@@ -133,8 +133,27 @@ jobs:
           git stash --quiet 2>/dev/null || true
           git fetch origin
           git checkout "$BRANCH"
+          # MAG2-487: fail-loud pre-pull collision detector. A prior [skip ci] ship that left
+          # module files UNTRACKED on the server (which a later commit now TRACKS) makes the
+          # git pull below abort opaquely ("untracked working tree files would be overwritten
+          # by merge") and silently blocks EVERY subsequent deploy. This names the exact
+          # colliding files + the reconcile steps so the failure is actionable. Purely additive
+          # + diagnostic: no collision => no output and the normal pull proceeds unchanged;
+          # it adds NO new exit path (the existing git pull still enforces the block), and it
+          # does NOT reset --hard / clean -fd (those would clobber the stashed runtime files
+          # app/etc/config.php + hyva-themes.json AND real untracked WIP / .bak recovery files).
+          COLLISIONS=$(git ls-files --others --exclude-standard 2>/dev/null | while IFS= read -r f; do
+            git cat-file -e "origin/$BRANCH:$f" 2>/dev/null && printf '%s\n' "$f"
+          done) || true
+          if [ -n "$COLLISIONS" ]; then
+            echo "❌ DEPLOY-BLOCK (MAG2-487): untracked files collide with tracked paths in origin/$BRANCH:"
+            echo "$COLLISIONS"
+            echo "   Likely a prior [skip ci] ship placed them manually. Reconcile before re-running:"
+            echo "   per file: verify byte-identical (git hash-object <f> == git rev-parse origin/$BRANCH:<f>), then rm the untracked copy; or commit them on $BRANCH."
+            echo "   Do NOT git reset --hard / git clean -fd (clobbers stashed runtime config + WIP). The git pull below will now abort naming these files."
+          fi
           git pull origin "$BRANCH"
-          
+
           echo "📦 Installing Composer dependencies..."
           composer install --no-dev --no-interaction
           
