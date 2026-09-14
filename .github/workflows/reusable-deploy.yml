@@ -32,6 +32,11 @@ on:
         description: 'URL for health check after deployment'
         required: false
         type: string
+      fault_injection:
+        description: 'STAGING-ONLY test hook (MAG2-724): before_pull | fetch | after_pull forces a failure at that point to prove the error handling. Ignored for any other environment.'
+        required: false
+        type: string
+        default: ''
     secrets:
       ssh_key:
         description: 'SSH private key'
@@ -47,120 +52,294 @@ jobs:
     environment:
       name: ${{ inputs.environment }}
       url: ${{ inputs.health_check_url }}
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.deploy_branch }}
-      
+
       - name: Setup SSH
         run: |
           mkdir -p ~/.ssh
           echo "${{ secrets.ssh_key }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H ${{ inputs.ssh_host }} >> ~/.ssh/known_hosts
-      
+
       - name: Deploy ${{ inputs.system_type }} application
+        env:
+          RUN_TAG: ${{ inputs.environment }}-${{ github.run_id }}-${{ github.run_attempt }}
+          DEPLOY_ENV: ${{ inputs.environment }}
+          FAULT: ${{ inputs.environment == 'staging' && inputs.fault_injection || '' }}
         run: |
           echo "Deploying ${{ inputs.system_type }} to ${{ inputs.environment }}..."
-          
+
           # Create deployment script based on system type
           if [ "${{ inputs.system_type }}" = "magento" ]; then
             cat > deploy.sh << 'EOF'
           #!/bin/bash
-          set -eo pipefail
-          
+          # Magento deploy, run DETACHED on the server by launch.sh under a per-docroot lock (MAG2-724 / MAG2-674).
+          #
+          # MAG2-724 (2026-09-13 production outage): maintenance used to be enabled with the Magento CLI AFTER git pull +
+          # composer install. That first CLI boot on the pulled, uncompiled tree threw "Interceptor not found", maintenance
+          # never came on, and the error trap re-opened the site on a tree whose config.php enabled modules setup:upgrade
+          # never registered -> HTTP 500. Now:
+          #   1. maintenance comes on by writing var/.maintenance.flag directly, before anything changes (no CLI boot);
+          #   2. this environment's cron:run and queue consumers stop before the tree changes;
+          #   3. the network fetch and the fast-forward check run BEFORE the tree changes; the tree phase only stashes and
+          #      fast-forwards (no network);
+          #   4. the error trap is phase-aware: before the tree changes it restores the site exactly as it was; once the tree
+          #      has changed it NEVER re-opens the site. var/.maintenance.deploy goes down with the flag and comes off only when
+          #      the site re-opens, so a re-run — even after a kill no trap could catch — knows the flag belongs to a deploy
+          #      that did not finish, and finishes the job;
+          #   5. cron is disabled and re-enabled by editing THIS environment's cron:run lines in place, under a lock shared by
+          #      both environments (they share one crontab); a saved crontab is never reinstalled, and an unreadable or empty
+          #      crontab is never written back.
+          # -E (errtrace) is required: without it a failure INSIDE a function exits the script WITHOUT running the ERR trap
+          # (measured with bash 5.3, temp-scripts/20260914_bash_err_trap_function_test.sh; re-checked on the server's 5.1.8).
+          set -Eeo pipefail
+          # launch.sh keeps its run files private with umask 077; the Magento tree needs the account default, or git and
+          # composer write files the web server cannot read (a 0600 pub/.htaccess is a 403 on every request).
+          umask 022
+
           APP_PATH="$1"
           BRANCH="$2"
           HEALTH_URL="$3"
-          BACKUP_DIR="/tmp/magento_deploy_backup_$$"
+          FAULT="${4:-}"
+          RUN_TAG="${5:-manual}"
+          DEPLOY_ENV="${6:-}"
+          # Run dir next to the docroots (= the account home; the pipeline's own login home is a different directory).
+          RUN_DIR="$(dirname "$APP_PATH")/.aic_deploy"
+          BACKUP_DIR="$RUN_DIR/backup_${RUN_TAG}"
+          CRON_LOCK="$RUN_DIR/crontab.lock"
           ENV_TOKEN="$(basename "$APP_PATH")"
           HEALTH_HOST="${HEALTH_URL#*://}"; HEALTH_HOST="${HEALTH_HOST%%/*}"
+          CRON_TAG="# MAG2-426-DEPLOY-DISABLED "
+          MARKER="var/.maintenance.deploy"
+          PHASE="preflight"
+          PRE_MAINT=0
+          INHERITED=0
+
+          # Test hook: honoured only when the workflow says staging AND the server clone itself is checked out on the staging
+          # branch — an independent server-side fact, so a caller that mislabels a production docroot cannot trigger it.
+          inject_fault() {
+            if [ "$FAULT" = "$1" ] && [ "$DEPLOY_ENV" = "staging" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "staging" ]; then
+              echo "🧪 FAULT INJECTION ($1, staging only): failing here on purpose (MAG2-724)"
+              false
+            fi
+          }
+
+          # Every crontab edit holds a lock shared by both environments (they share one crontab), refuses an unreadable or
+          # empty read, and refuses a result whose line count differs from what it read. It edits files, so the crontab's
+          # bytes are kept exactly (a $(crontab -l) round-trip would drop its trailing blank line).
+          cron_edit() {
+            (
+              trap - ERR
+              flock -w 120 8 || { echo "⚠️ crontab lock busy for 120s — not editing the shared crontab"; exit 1; }
+              # Named after the run, so a copy left by a killed edit falls under launch.sh's 90-day prune.
+              cur="$RUN_DIR/$RUN_TAG.crontab.cur"; new="$RUN_DIR/$RUN_TAG.crontab.new"
+              if ! crontab -l > "$cur"; then echo "⚠️ crontab -l failed — refusing to write the shared crontab"; rm -f "$cur"; exit 1; fi
+              if [ ! -s "$cur" ]; then echo "⚠️ crontab -l returned nothing — refusing to write the shared crontab"; rm -f "$cur"; exit 1; fi
+              if ! sed "$1" "$cur" > "$new"; then echo "⚠️ sed failed — not editing the shared crontab"; rm -f "$cur" "$new"; exit 1; fi
+              if cmp -s "$cur" "$new"; then rm -f "$cur" "$new"; exit 0; fi
+              if [ "$(wc -l < "$new")" -ne "$(wc -l < "$cur")" ]; then echo "⚠️ crontab edit changed the line count — refusing"; rm -f "$cur" "$new"; exit 1; fi
+              rc=0; crontab - < "$new" || rc=$?
+              rm -f "$cur" "$new"
+              exit "$rc"
+            ) 8> "$CRON_LOCK"
+          }
+          # Comment out THIS environment's ACTIVE cron:run lines only (lines already commented are left alone).
+          cron_disable() {
+            cron_edit "\|^[^#].*$ENV_TOKEN.*cron:run|s|^|$CRON_TAG|"
+          }
+          # Re-enable THIS environment's deploy-disabled cron:run lines, stripping every repeat of the prefix (the old workflow
+          # could prefix a line twice). Never reinstalls a saved crontab.
+          cron_restore() {
+            cron_edit "\|^$CRON_TAG.*$ENV_TOKEN.*cron:run|s|^\($CRON_TAG\)*||"
+          }
+          # How many of THIS environment's cron:run lines carry the deploy prefix; "?" when the crontab cannot be read.
+          cron_disabled_lines() {
+            local c
+            c="$(crontab -l 2>/dev/null)" || { echo "?"; return 0; }
+            printf '%s\n' "$c" | grep -c "^$CRON_TAG.*$ENV_TOKEN.*cron:run" || true
+          }
+          # Untracked paths that would stop `git merge --ff-only origin/$BRANCH`: an untracked file at a path the incoming
+          # commits add, or an untracked file where they need a directory. Ignored files are simply overwritten by the merge,
+          # and a tracked file the commits replace is removed by it, so neither is listed. --no-renames: under rename detection
+          # a moved file is listed as R, and its new path would escape --diff-filter=A. Every pipeline is checked explicitly,
+          # because errexit does not apply inside the guarded command substitution that calls this.
+          untracked_in_the_way() {
+            local p d
+            git diff --no-renames --name-only --diff-filter=A -z HEAD "origin/$BRANCH" | xargs -0 -r git --literal-pathspecs ls-files --others --exclude-standard -- || return 1
+            git diff --no-renames --name-only --diff-filter=A -z HEAD "origin/$BRANCH" | while IFS= read -r -d '' p; do
+              d="$p"
+              while [ "${d%/*}" != "$d" ]; do
+                d="${d%/*}"
+                if [ -e "$d" ] && [ ! -d "$d" ] && [ -n "$(git --literal-pathspecs ls-files --others --exclude-standard -- "$d")" ]; then printf '%s\n' "$d"; fi
+              done
+            done | sort -u || return 1
+          }
 
           cd "$APP_PATH"
-          
-          # Cleanup function — runs on any failure
+
+          # Who holds the maintenance flag is settled BEFORE anything that can fail, so a failure at any later point knows
+          # whether this run may remove it.
+          if [ -f var/.maintenance.flag ]; then
+            if [ -f "$MARKER" ]; then
+              INHERITED=1
+              echo "ℹ️ Maintenance was left ON by a deploy that did not finish ($(head -c 400 "$MARKER" | tr '\n' ' ')). This run finishes the job and re-opens the site."
+            else
+              PRE_MAINT=1
+              echo "ℹ️ Maintenance was already ON (set by hand); it will be left on at the end."
+            fi
+          fi
+
+          # Phase-aware cleanup — runs on any failure, and on TERM (which passes exit code 143 as $1). INT and HUP are not
+          # trapped: the detached launch starts this script with both ignored, and bash cannot trap a signal ignored at entry.
           cleanup_on_failure() {
             local exit_code=$?
+            if [ -n "${1:-}" ]; then exit_code="$1"; fi
+            trap - ERR TERM
+            set +e
             echo ""
-            echo "❌ Deployment failed at line $BASH_LINENO (exit code: $exit_code)"
-            echo "🔄 Rolling back..."
-          
-            # Regenerate static if the version file is missing — more robust than only
-            # restoring the version string, since setup:upgrade/di:compile may have wiped
-            # the actual pub/static version dirs; fall back to the early backup. (MAG2-416)
-            if [ ! -f pub/static/deployed_version.txt ]; then
-              php bin/magento setup:static-content:deploy -f en_US 2>/dev/null || true
-              if [ ! -f pub/static/deployed_version.txt ] && [ -f "$BACKUP_DIR/deployed_version.txt" ]; then
-                cp "$BACKUP_DIR/deployed_version.txt" pub/static/deployed_version.txt
-              fi
-            fi
-
-            # Flush cache so restored static version is recognized
-            php bin/magento cache:flush 2>/dev/null || true
-
-            # Only re-open the site if static is actually present; otherwise LEAVE maintenance
-            # ON (friendly 503) for manual recovery rather than exposing a raw 500. (MAG2-416)
-            if [ -f pub/static/deployed_version.txt ]; then
-              php bin/magento maintenance:disable 2>/dev/null || true
-              echo "🔄 Rollback complete. Site serving with restored static content."
+            if [ -n "${1:-}" ]; then
+              echo "❌ Deployment stopped by a signal in phase '$PHASE' (exit code: $exit_code)"
             else
-              echo "⚠️ deployed_version.txt still missing — LEAVING MAINTENANCE MODE ON; run: php bin/magento setup:static-content:deploy -f en_US"
+              echo "❌ Deployment failed in phase '$PHASE' near line ${BASH_LINENO[0]} (exit code: $exit_code)"
             fi
-
-            # MAG2-426: restore this env's crontab (re-enable cron:run) before cleanup
-            [ -s "$BACKUP_DIR/crontab.bak" ] && crontab "$BACKUP_DIR/crontab.bak" 2>/dev/null || true
-
-            # Clean up backup dir
-            rm -rf "$BACKUP_DIR"
+            case "$PHASE" in
+              preflight|writers|fetch)
+                if [ "$INHERITED" = "1" ]; then
+                  # A previous deploy did not finish, so the tree may be unbuilt: nothing to restore, keep it closed.
+                  echo "⛔ Maintenance stays ON: a previous deploy did not finish, so the tree may be unbuilt ($MARKER kept)."
+                  echo "   Fix the cause and re-run the deploy, or follow ops-runbook section 4."
+                else
+                  # The code tree has NOT changed: put the site back exactly as it was.
+                  KEEP_BACKUP=0
+                  if [ "$PHASE" != "preflight" ] && [ "$(cron_disabled_lines)" != "0" ]; then
+                    if cron_restore && [ "$(cron_disabled_lines)" = "0" ]; then
+                      echo "↩️ $ENV_TOKEN cron:run re-enabled"
+                    else
+                      KEEP_BACKUP=1
+                      echo "⚠️ could not confirm $ENV_TOKEN cron:run is enabled — check its line for the '$CRON_TAG' prefix (crontab -l). Backups: $BACKUP_DIR"
+                    fi
+                  fi
+                  if [ "$PRE_MAINT" = "0" ]; then
+                    # This run set the flag and the marker: take both off.
+                    rm -f var/.maintenance.flag "$MARKER" && echo "↩️ maintenance flag removed — code unchanged, site open as before"
+                  fi
+                  if [ "$KEEP_BACKUP" = "0" ]; then rm -rf "$BACKUP_DIR"; fi
+                fi
+                ;;
+              tree|built)
+                touch var/.maintenance.flag
+                if [ "$PHASE" = "tree" ]; then WHAT="the pulled code is not built"; else WHAT="the build completed but a later step failed"; fi
+                echo "⛔ LEAVING MAINTENANCE ON and $ENV_TOKEN cron:run DISABLED — $WHAT."
+                if [ "$PRE_MAINT" = "0" ]; then
+                  echo "run $RUN_TAG failed in phase $PHASE at $(date -u +%FT%TZ) (exit $exit_code)" > "$MARKER"
+                  echo "   Recover EITHER by re-running this deploy (it sees $MARKER, finishes the build, re-opens the site"
+                  echo "   and re-enables cron), OR by the ops-runbook section 4 manual sequence followed by:"
+                  echo "     php bin/magento maintenance:disable && rm -f $MARKER"
+                  echo "     and removing the '$CRON_TAG' prefix from the $ENV_TOKEN cron:run line (crontab -e)."
+                else
+                  # Maintenance was set by hand before this deploy: no marker, so a re-run finishes the build and leaves it on.
+                  echo "   Maintenance was set by hand before this deploy, so no marker is written: re-running this deploy finishes"
+                  echo "   the build, re-enables cron and leaves maintenance ON. Or follow the ops-runbook section 4 manual sequence"
+                  echo "   and remove the '$CRON_TAG' prefix from the $ENV_TOKEN cron:run line (crontab -e)."
+                fi
+                echo "   Backups for this run: $BACKUP_DIR"
+                ;;
+              open)
+                if [ "$(cron_disabled_lines)" != "0" ]; then
+                  if cron_restore && [ "$(cron_disabled_lines)" = "0" ]; then echo "↩️ $ENV_TOKEN cron:run re-enabled"; else echo "⚠️ $ENV_TOKEN cron:run is STILL DISABLED — remove the '$CRON_TAG' prefix from its line (crontab -e). Backups: $BACKUP_DIR"; fi
+                fi
+                echo "⚠️ Site left OPEN (the build completed); investigate the failed post-open step."
+                ;;
+            esac
             exit $exit_code
           }
-          
+
           trap cleanup_on_failure ERR
-          
-          # Create backup directory + back up deployed_version.txt EARLY, before anything
-          # (setup:upgrade / di:compile / static-content) can wipe pub/static. (MAG2-416)
+          trap 'cleanup_on_failure 143' TERM
+
+          if [ "$PRE_MAINT" = "0" ] && [ "$INHERITED" = "0" ]; then
+            # The marker goes down BEFORE the flag and comes off only when the site re-opens, so a run killed where no trap
+            # can run (kill -9, OOM, reboot) leaves flag + marker, and the next run finishes the job instead of taking the flag
+            # for maintenance set by hand.
+            echo "run $RUN_TAG in progress since $(date -u +%FT%TZ)" > "$MARKER"
+          fi
+          echo "🔒 Maintenance ON via var/.maintenance.flag — no CLI boot on a stale tree (MAG2-724)..."
+          touch var/.maintenance.flag
+
+          # Private run directory next to the docroots; mkdir -m does not tighten a directory that already exists.
+          mkdir -p -m 700 "$RUN_DIR"
+          chmod 700 "$RUN_DIR"
           mkdir -p "$BACKUP_DIR"
+          # Back up deployed_version.txt EARLY, before setup:upgrade / di:compile / static-content can wipe pub/static. (MAG2-416)
           if [ -f pub/static/deployed_version.txt ]; then
             cp pub/static/deployed_version.txt "$BACKUP_DIR/deployed_version.txt"
           fi
+          crontab -l > "$BACKUP_DIR/crontab.before" 2>/dev/null || true   # forensic copy only — never reinstalled
 
-          echo "📦 Pulling latest code..."
-          # NOTE: git stash is never popped — it silently stashes the server's uncommitted env
-          # files (app/etc/config.php, hyva-themes.json) each deploy. Out of scope for the
-          # outage fix; tracked as MAG2-416 "Deferred".
-          git stash --quiet 2>/dev/null || true
-          git fetch origin
-          git checkout "$BRANCH"
-          git pull origin "$BRANCH"
-          
-          echo "📦 Installing Composer dependencies..."
-          composer install --no-dev --no-interaction
-          
-          echo "🔒 Enabling maintenance mode..."
-          php bin/magento maintenance:enable
-          
-          # MAG2-426: stop background writers BEFORE clearing/compiling. cron:run +
-          # cron_consumers_runner repopulate generated/code during di:compile's internal
-          # regenerate → "rmdir … Directory not empty" + a failed/partial compile (confirmed
-          # on prod run 27469722563). The atomic mv below protects only the INITIAL clear;
-          # di:compile's own clear still races live writers, so the MAG2-416 "atomic mv is
-          # enough, no consumer-stop" assumption was wrong. Per runbook §4 + CLAUDE.md
-          # DI-graph prerequisites, stop them. The crontab is SHARED across staging+prod and
-          # its only cron:run targets prod — disable ONLY this env's lines (match $ENV_TOKEN),
-          # never the other env's; on staging this matches nothing (no staging cron) = no-op.
-          echo "🛑 Stopping background writers for $ENV_TOKEN (MAG2-426)..."
-          crontab -l > "$BACKUP_DIR/crontab.bak" 2>/dev/null || true
-          if [ -s "$BACKUP_DIR/crontab.bak" ]; then
-            crontab -l 2>/dev/null | sed "\|$ENV_TOKEN.*cron:run|s|^|# MAG2-426-DEPLOY-DISABLED |" | crontab - 2>/dev/null || true
-          fi
-          # Kill this env's in-flight cron:run + queue consumers. Separate commands; this
-          # script's argv (bash /tmp/deploy.sh <app_path> ...) contains $ENV_TOKEN but NOT
+          # MAG2-426 + MAG2-724: stop background writers BEFORE the tree changes. cron:run + cron_consumers_runner
+          # repopulate generated/code during di:compile and would also run against pulled, unbuilt code.
+          PHASE="writers"
+          echo "🛑 Stopping background writers for $ENV_TOKEN (MAG2-426, MAG2-724)..."
+          cron_disable
+          # Kill this env's in-flight cron:run + queue consumers. This script's argv contains $ENV_TOKEN but NOT
           # "cron:run"/"queue:consumers:start", so no pkill self-kill. Best-effort.
           pkill -f "$ENV_TOKEN.*cron:run" 2>/dev/null || true
           pkill -f "$ENV_TOKEN.*queue:consumers:start" 2>/dev/null || true
           sleep 3   # let any in-flight on-demand class generation settle
+
+          inject_fault before_pull
+
+          # Network and ancestry checks run while the tree is still unchanged, so a failure here restores the site.
+          PHASE="fetch"
+          inject_fault fetch
+          echo "📡 Fetching origin/$BRANCH (before any change to the tree)..."
+          git fetch origin "$BRANCH"
+          git rev-parse --verify "origin/$BRANCH" > /dev/null
+          # Command substitutions below are guarded with `||`: an unguarded failing one runs the ERR trap inside the substitution
+          # and then again in this shell (measured on bash 5.1.8 and 5.3).
+          CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" || CUR_BRANCH="(unknown)"
+          if [ "$CUR_BRANCH" != "$BRANCH" ]; then
+            echo "FATAL: the server tree is on branch $CUR_BRANCH, not $BRANCH — refusing"
+            false
+          fi
+          if ! git merge-base --is-ancestor HEAD "origin/$BRANCH"; then
+            echo "FATAL: origin/$BRANCH is not a fast-forward of the server's HEAD — refusing (the server branch has diverged)"
+            false
+          fi
+          # Anything that would stop the merge is refused here, while the tree is unchanged, rather than in the tree phase.
+          GIT_INDEX_LOCK="$(git rev-parse --git-path index.lock)" || { echo "FATAL: could not locate the git index lock"; false; }
+          if [ -e "$GIT_INDEX_LOCK" ]; then
+            echo "FATAL: $GIT_INDEX_LOCK exists — a git command is running or died holding it; remove it only once no git process is running"
+            false
+          fi
+          COLLIDE="$(untracked_in_the_way)" || { echo "FATAL: the untracked-file pre-check failed"; false; }
+          if [ -n "$COLLIDE" ]; then
+            echo "FATAL: untracked files on the server are in the way of origin/$BRANCH — move them aside and re-run:"
+            printf '%s\n' "$COLLIDE" | sed 's/^/     /'
+            false
+          fi
+
+          # From here the code tree changes: a failure must NOT re-open the site.
+          PHASE="tree"
+          if [ "$PRE_MAINT" = "0" ]; then
+            # Lets an operator reading the marker tell a run that died before the tree changed from one that got this far.
+            echo "run $RUN_TAG reached the tree phase at $(date -u +%FT%TZ)" >> "$MARKER"
+          fi
+          echo "📦 Applying origin/$BRANCH (fast-forward only)..."
+          # NOTE: git stash is never popped — it silently stashes the server's uncommitted env files
+          # (app/etc/config.php, hyva-themes.json) each deploy. Tracked as MAG2-416 "Deferred".
+          git stash --quiet 2>/dev/null || true
+          git merge --ff-only "origin/$BRANCH"
+
+          inject_fault after_pull
+
+          echo "📦 Installing Composer dependencies..."
+          composer install --no-dev --no-interaction
 
           # Atomic generated/ swap (NOT rm -rf): the rename itself can't be raced. (MAG2-416)
           echo "🧹 Swapping generated/ atomically + clearing preprocessed templates..."
@@ -179,7 +358,7 @@ jobs:
 
           echo "📦 Composer autoload (optimized, after compile)..."
           composer dump-autoload --optimize --no-dev
-          
+
           echo "🔧 Deploying static content..."
           php bin/magento setup:static-content:deploy -f en_US
 
@@ -188,12 +367,12 @@ jobs:
             cp "$BACKUP_DIR/deployed_version.txt" pub/static/deployed_version.txt
           fi
 
-          # Hard gate: never disable maintenance on a site with no static version. A missing
-          # file here trips the ERR trap (regenerate + keep maintenance ON) instead of a 500.
+          # Hard gate: never open a site with no static version (trips the trap in phase 'tree': maintenance stays ON).
           if [ ! -f pub/static/deployed_version.txt ]; then
-            echo "FATAL: deployed_version.txt missing after static deploy — aborting into rollback"
+            echo "FATAL: deployed_version.txt missing after static deploy — leaving maintenance on"
             false
           fi
+          PHASE="built"
 
           echo "🧹 Flushing cache..."
           php bin/magento cache:flush
@@ -201,18 +380,30 @@ jobs:
           echo "🔁 Reindexing catalogsearch_fulltext..."
           php bin/magento indexer:reindex catalogsearch_fulltext || true
 
-          echo "🔓 Disabling maintenance mode..."
-          php bin/magento maintenance:disable
+          if [ "$PRE_MAINT" = "1" ]; then
+            echo "ℹ️ Maintenance was already ON before this deploy (set by hand) — leaving it on."
+          else
+            echo "🔓 Disabling maintenance mode..."
+            php bin/magento maintenance:disable
+            rm -f "$MARKER"
+          fi
+          PHASE="open"
 
-          # MAG2-426: restore this env's crontab (re-enable cron:run); consumers restart on
-          # the next cron tick.
-          [ -s "$BACKUP_DIR/crontab.bak" ] && crontab "$BACKUP_DIR/crontab.bak" 2>/dev/null || true
+          # Re-enable this environment's cron:run (consumers restart on the next cron tick), and confirm no deploy prefix is
+          # left on its line — that also catches a line the old workflow prefixed twice.
+          if [ "$(cron_disabled_lines)" != "0" ]; then
+            if cron_restore && [ "$(cron_disabled_lines)" = "0" ]; then
+              echo "↩️ $ENV_TOKEN cron:run re-enabled"
+            else
+              echo "❌ could not re-enable $ENV_TOKEN cron:run"
+              false
+            fi
+          fi
 
-          # MAG2-426: real post-deploy health check — server-side against the origin
-          # (https://10.64.162.42/ with the env Host header) so it BYPASSES the Cloudflare WAF
-          # that 403s the GitHub-runner curl. A non-200 here fails the deploy (→ ERR trap), so
-          # a red run now means a genuinely unhealthy deploy, not the routine WAF 403.
-          if [ -n "$HEALTH_HOST" ]; then
+          # MAG2-426: real post-deploy health check — server-side against the origin (https://10.64.162.42/ with the env
+          # Host header) so it BYPASSES the Cloudflare WAF that 403s the GitHub-runner curl. A non-200 fails the deploy
+          # (trap in phase 'open': the site stays open, the run goes red). Skipped while maintenance was set by hand.
+          if [ -n "$HEALTH_HOST" ] && [ "$PRE_MAINT" = "0" ]; then
             echo "🏥 Health check (origin 10.64.162.42, Host: $HEALTH_HOST)..."
             HC_OK=0
             for attempt in 1 2 3 4 5; do
@@ -226,44 +417,158 @@ jobs:
             fi
           fi
 
-          # Prune old generated backups (keep most recent 1) + clean up version backup
+          # Prune old generated backups (keep most recent 1) + clean up this run's backups
           ls -dt generated.old.* 2>/dev/null | tail -n +2 | xargs -r rm -rf 2>/dev/null || true
           rm -rf "$BACKUP_DIR"
 
           echo "✅ Deployment complete!"
           EOF
-          
+
+            # MAG2-724 / MAG2-674: launch.sh takes a per-docroot lock, then starts deploy.sh DETACHED (setsid nohup, stdin from
+            # /dev/null) in a private run directory, recording its PID and exit code (the rc file is written atomically). The
+            # lock is held by the detached wrapper until the deploy ends, so a cancelled or timed-out job can never let a second
+            # deploy start on the same docroot. The runner polls with short SSH calls. The recorded PID leads the deploy's
+            # process group: the runner checks the whole group, and a deploy is stopped by hand with `kill -TERM -- -<pid>`
+            # (deploy.sh's trap runs, and the wrapper still records the exit code).
+            cat > launch.sh << 'EOF'
+          #!/bin/bash
+          # launch.sh <run dir> <run tag> <app path> <branch> <health url> <fault> <run tag> <deploy env>
+          RUN_DIR="$1"; TAG="$2"; shift 2
+          case "$RUN_DIR" in */.aic_deploy) ;; *) echo "REFUSED: unexpected run dir"; exit 64 ;; esac
+          umask 077
+          mkdir -p -m 700 "$RUN_DIR" && chmod 700 "$RUN_DIR" || exit 1
+          SCRIPT="$RUN_DIR/$TAG.sh"; LOG="$RUN_DIR/$TAG.log"; RC="$RUN_DIR/$TAG.rc"; PIDF="$RUN_DIR/$TAG.pid"
+          exec 9> "$RUN_DIR/$(basename "$1").lock"
+          if ! flock -n 9; then
+            echo "REFUSED: a deploy is already running for $(basename "$1")"
+            exit 75
+          fi
+          # Prune this environment's run files and failed-run backups older than 90 days (lock files are named differently).
+          find "$RUN_DIR" -maxdepth 1 -type f -name "${TAG%%-*}-*" -mtime +90 -delete 2>/dev/null
+          find "$RUN_DIR" -maxdepth 1 -type d -name "backup_${TAG%%-*}-*" -mtime +90 -exec rm -rf {} + 2>/dev/null
+          rm -f "$RC" "$RC.tmp" "$PIDF"
+          export SCRIPT LOG RC PIDF
+          # The wrapper traps TERM with a handler (an ignored signal would be inherited and deploy.sh could not trap it), so it
+          # outlives `kill -TERM -- -<pid>` long enough to record deploy.sh's exit code. Only the wrapper holds fd 9 (the lock).
+          setsid nohup bash -c 'trap : TERM; echo $$ > "$PIDF"; bash "$SCRIPT" "$@" 9>&- > "$LOG" 2>&1; echo $? > "$RC.tmp"; mv "$RC.tmp" "$RC"' deploy "$@" < /dev/null > /dev/null 2>&1 &
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if [ -s "$PIDF" ]; then break; fi
+            sleep 0.2
+          done
+          echo "LAUNCHED pid=$(cat "$PIDF" 2>/dev/null) tag=$TAG"
+          EOF
+
           elif [ "${{ inputs.system_type }}" = "odoo" ]; then
             cat > deploy.sh << 'EOF'
           #!/bin/bash
           set -e
-          
+
           APP_PATH="$1"
           BRANCH="$2"
-          
+
           echo "📦 Pulling latest code..."
           cd "$APP_PATH"
           git fetch origin
           git checkout "$BRANCH"
           git pull origin "$BRANCH"
-          
+
           echo "📦 Installing Python dependencies..."
           pip3 install -r requirements.txt --user
-          
+
           echo "🔧 Updating Odoo modules..."
           # Restart Odoo service (adjust service name as needed)
           sudo systemctl restart odoo
-          
+
           echo "✅ Deployment complete!"
           EOF
           fi
-          
+
           chmod +x deploy.sh
-          
-          # Execute deployment via SSH
-          scp -o IdentitiesOnly=yes -i ~/.ssh/deploy_key deploy.sh ${{ inputs.ssh_user }}@${{ inputs.ssh_host }}:/tmp/
-          ssh -o IdentitiesOnly=yes -i ~/.ssh/deploy_key ${{ inputs.ssh_user }}@${{ inputs.ssh_host }} "bash /tmp/deploy.sh ${{ inputs.app_path }} ${{ inputs.deploy_branch }} '${{ inputs.health_check_url }}'"
-      
+
+          if [ "${{ inputs.system_type }}" = "magento" ]; then
+            case "$FAULT" in
+              ''|before_pull|fetch|after_pull) ;;
+              *) echo "❌ invalid fault_injection value — refusing"; exit 1 ;;
+            esac
+            if [ -n "$FAULT" ]; then echo "🧪 fault injection requested for $DEPLOY_ENV: $FAULT"; fi
+            REMOTE="${{ inputs.ssh_user }}@${{ inputs.ssh_host }}"
+            SSH_OPTS="-o IdentitiesOnly=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i $HOME/.ssh/deploy_key"
+            # The ssh login has its own home directory, so "~" is ambiguous: use the directory next to the docroots.
+            RDIR="$(dirname "${{ inputs.app_path }}")/.aic_deploy"
+
+            ssh $SSH_OPTS "$REMOTE" "mkdir -p -m 700 $RDIR && chmod 700 $RDIR"
+            scp $SSH_OPTS deploy.sh "$REMOTE:$RDIR/${RUN_TAG}.sh"
+            scp $SSH_OPTS launch.sh "$REMOTE:$RDIR/${RUN_TAG}.launch.sh"
+            LAUNCH_RC=0
+            LAUNCH_OUT=$(ssh $SSH_OPTS "$REMOTE" "bash $RDIR/${RUN_TAG}.launch.sh $RDIR ${RUN_TAG} '${{ inputs.app_path }}' '${{ inputs.deploy_branch }}' '${{ inputs.health_check_url }}' '${FAULT}' '${RUN_TAG}' '${DEPLOY_ENV}'") || LAUNCH_RC=$?
+            echo "$LAUNCH_OUT"
+            if [ "$LAUNCH_RC" = "75" ]; then
+              echo "❌ Refused: a deploy is already running on the server for this docroot. Nothing was started."
+              ssh $SSH_OPTS "$REMOTE" "rm -f $RDIR/${RUN_TAG}.sh $RDIR/${RUN_TAG}.launch.sh" 2>/dev/null || true
+              exit 1
+            fi
+            if [ "$LAUNCH_RC" = "255" ]; then
+              echo "❌ The SSH connection failed during the launch (rc 255), so the deploy MAY be running: check $RDIR/${RUN_TAG}.pid and $RDIR/${RUN_TAG}.log on the server before re-running."
+              exit 1
+            fi
+            if [ "$LAUNCH_RC" != "0" ]; then
+              echo "❌ launch failed (rc $LAUNCH_RC) — check $RDIR/${RUN_TAG}.pid on the server before re-running"
+              exit 1
+            fi
+            PID=""
+            if [[ "$LAUNCH_OUT" =~ pid=([0-9]+) ]]; then PID="${BASH_REMATCH[1]}"; fi
+
+            # Poll until the rc file appears: stream new log bytes; an unusable answer is a miss; keep polling to the deadline
+            # (giving up early stops nothing on the server); report at once if the deploy's whole process group is gone without
+            # an rc (checking only the wrapper would miss a deploy.sh still running after its wrapper died).
+            OFFSET=0
+            MISSES=0
+            DEADLINE=$(( $(date +%s) + 5400 ))
+            while true; do
+              sleep 20
+              STATE=$(ssh $SSH_OPTS "$REMOTE" "cd $RDIR && s=\$(stat -c %s ${RUN_TAG}.log 2>/dev/null || echo 0); r=\$(cat ${RUN_TAG}.rc 2>/dev/null); a=1; if [ -n '${PID}' ]; then kill -0 -- -'${PID}' 2>/dev/null || a=0; fi; echo \"size=\$s rc=\$r alive=\$a\"" 2>/dev/null) || STATE=""
+              if [[ "$STATE" =~ ^size=([0-9]+)\ rc=([0-9]*)\ alive=([01])$ ]]; then
+                SIZE="${BASH_REMATCH[1]}"; RC="${BASH_REMATCH[2]}"; ALIVE="${BASH_REMATCH[3]}"
+                MISSES=0
+              else
+                MISSES=$((MISSES + 1))
+                echo "⚠️ poll: no usable answer from the server ($MISSES)"
+                if [ "$(date +%s)" -gt "$DEADLINE" ]; then
+                  echo "❌ Timed out after 90 minutes. The deploy may still be running on the server — read $RDIR/${RUN_TAG}.log before retrying."
+                  exit 1
+                fi
+                continue
+              fi
+              if [ "$SIZE" -gt "$OFFSET" ]; then
+                if ssh $SSH_OPTS "$REMOTE" "tail -c +$((OFFSET + 1)) $RDIR/${RUN_TAG}.log | head -c $((SIZE - OFFSET))" 2>/dev/null; then
+                  OFFSET=$SIZE
+                fi
+              fi
+              if [ -n "$RC" ]; then
+                ssh $SSH_OPTS "$REMOTE" "tail -c +$((OFFSET + 1)) $RDIR/${RUN_TAG}.log" 2>/dev/null || true
+                echo ""
+                echo "deploy.sh exited with code $RC (server log kept at $RDIR/${RUN_TAG}.log)"
+                ssh $SSH_OPTS "$REMOTE" "rm -f $RDIR/${RUN_TAG}.sh $RDIR/${RUN_TAG}.launch.sh $RDIR/${RUN_TAG}.rc $RDIR/${RUN_TAG}.pid $RDIR/${RUN_TAG}.crontab.cur $RDIR/${RUN_TAG}.crontab.new" 2>/dev/null || true
+                exit "$RC"
+              fi
+              if [ "$ALIVE" = "0" ]; then
+                sleep 3
+                RC2=$(ssh $SSH_OPTS "$REMOTE" "cat $RDIR/${RUN_TAG}.rc 2>/dev/null" 2>/dev/null) || RC2=""
+                if [[ "$RC2" =~ ^[0-9]+$ ]]; then continue; fi
+                echo "❌ The deploy's process group on the server is gone without an exit code (killed?). Read $RDIR/${RUN_TAG}.log"
+                exit 1
+              fi
+              if [ "$(date +%s)" -gt "$DEADLINE" ]; then
+                echo "❌ Timed out after 90 minutes. The deploy may still be running on the server — read $RDIR/${RUN_TAG}.log before retrying."
+                exit 1
+              fi
+            done
+          else
+            # Execute deployment via SSH
+            scp -o IdentitiesOnly=yes -i ~/.ssh/deploy_key deploy.sh ${{ inputs.ssh_user }}@${{ inputs.ssh_host }}:/tmp/
+            ssh -o IdentitiesOnly=yes -i ~/.ssh/deploy_key ${{ inputs.ssh_user }}@${{ inputs.ssh_host }} "bash /tmp/deploy.sh ${{ inputs.app_path }} ${{ inputs.deploy_branch }} '${{ inputs.health_check_url }}'"
+          fi
+
       - name: Health check (informational)
         if: inputs.health_check_url != ''
         run: |
@@ -273,7 +578,7 @@ jobs:
           # so a non-200 here is expected and used to mask genuine deploy failures (the bug).
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 ${{ inputs.health_check_url }} || echo 000)
           echo "ℹ️ Public URL ${{ inputs.health_check_url }} from GH runner → HTTP $HTTP_CODE (403/000 expected: Cloudflare WAF blocks the runner; real gate is the server-side origin check in the deploy step — MAG2-426)."
-      
+
       - name: Deployment summary
         if: always()
         run: |
