@@ -71,11 +71,20 @@ jobs:
           RUN_TAG: ${{ inputs.environment }}-${{ github.run_id }}-${{ github.run_attempt }}
           DEPLOY_ENV: ${{ inputs.environment }}
           FAULT: ${{ inputs.environment == 'staging' && inputs.fault_injection || '' }}
+          # The inputs reach the script below as environment variables, so its run block holds no expression at all.
+          # GitHub evaluates a run block that contains expressions as ONE expression, capped at 21,000 characters; this
+          # block is longer than that, and with inline expressions GitHub refused to start the workflow (MAG2-724).
+          SYSTEM_TYPE: ${{ inputs.system_type }}
+          APP_PATH_IN: ${{ inputs.app_path }}
+          DEPLOY_BRANCH: ${{ inputs.deploy_branch }}
+          HEALTH_URL_IN: ${{ inputs.health_check_url }}
+          SSH_USER: ${{ inputs.ssh_user }}
+          SSH_HOST: ${{ inputs.ssh_host }}
         run: |
-          echo "Deploying ${{ inputs.system_type }} to ${{ inputs.environment }}..."
+          echo "Deploying $SYSTEM_TYPE to $DEPLOY_ENV..."
 
           # Create deployment script based on system type
-          if [ "${{ inputs.system_type }}" = "magento" ]; then
+          if [ "$SYSTEM_TYPE" = "magento" ]; then
             cat > deploy.sh << 'EOF'
           #!/bin/bash
           # Magento deploy, run DETACHED on the server by launch.sh under a per-docroot lock (MAG2-724 / MAG2-674).
@@ -458,7 +467,7 @@ jobs:
           echo "LAUNCHED pid=$(cat "$PIDF" 2>/dev/null) tag=$TAG"
           EOF
 
-          elif [ "${{ inputs.system_type }}" = "odoo" ]; then
+          elif [ "$SYSTEM_TYPE" = "odoo" ]; then
             cat > deploy.sh << 'EOF'
           #!/bin/bash
           set -e
@@ -485,22 +494,22 @@ jobs:
 
           chmod +x deploy.sh
 
-          if [ "${{ inputs.system_type }}" = "magento" ]; then
+          if [ "$SYSTEM_TYPE" = "magento" ]; then
             case "$FAULT" in
               ''|before_pull|fetch|after_pull) ;;
               *) echo "❌ invalid fault_injection value — refusing"; exit 1 ;;
             esac
             if [ -n "$FAULT" ]; then echo "🧪 fault injection requested for $DEPLOY_ENV: $FAULT"; fi
-            REMOTE="${{ inputs.ssh_user }}@${{ inputs.ssh_host }}"
+            REMOTE="$SSH_USER@$SSH_HOST"
             SSH_OPTS="-o IdentitiesOnly=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i $HOME/.ssh/deploy_key"
             # The ssh login has its own home directory, so "~" is ambiguous: use the directory next to the docroots.
-            RDIR="$(dirname "${{ inputs.app_path }}")/.aic_deploy"
+            RDIR="$(dirname "$APP_PATH_IN")/.aic_deploy"
 
             ssh $SSH_OPTS "$REMOTE" "mkdir -p -m 700 $RDIR && chmod 700 $RDIR"
             scp $SSH_OPTS deploy.sh "$REMOTE:$RDIR/${RUN_TAG}.sh"
             scp $SSH_OPTS launch.sh "$REMOTE:$RDIR/${RUN_TAG}.launch.sh"
             LAUNCH_RC=0
-            LAUNCH_OUT=$(ssh $SSH_OPTS "$REMOTE" "bash $RDIR/${RUN_TAG}.launch.sh $RDIR ${RUN_TAG} '${{ inputs.app_path }}' '${{ inputs.deploy_branch }}' '${{ inputs.health_check_url }}' '${FAULT}' '${RUN_TAG}' '${DEPLOY_ENV}'") || LAUNCH_RC=$?
+            LAUNCH_OUT=$(ssh $SSH_OPTS "$REMOTE" "bash $RDIR/${RUN_TAG}.launch.sh $RDIR ${RUN_TAG} '$APP_PATH_IN' '$DEPLOY_BRANCH' '$HEALTH_URL_IN' '${FAULT}' '${RUN_TAG}' '${DEPLOY_ENV}'") || LAUNCH_RC=$?
             echo "$LAUNCH_OUT"
             if [ "$LAUNCH_RC" = "75" ]; then
               echo "❌ Refused: a deploy is already running on the server for this docroot. Nothing was started."
@@ -565,8 +574,8 @@ jobs:
             done
           else
             # Execute deployment via SSH
-            scp -o IdentitiesOnly=yes -i ~/.ssh/deploy_key deploy.sh ${{ inputs.ssh_user }}@${{ inputs.ssh_host }}:/tmp/
-            ssh -o IdentitiesOnly=yes -i ~/.ssh/deploy_key ${{ inputs.ssh_user }}@${{ inputs.ssh_host }} "bash /tmp/deploy.sh ${{ inputs.app_path }} ${{ inputs.deploy_branch }} '${{ inputs.health_check_url }}'"
+            scp -o IdentitiesOnly=yes -i ~/.ssh/deploy_key deploy.sh "$SSH_USER@$SSH_HOST:/tmp/"
+            ssh -o IdentitiesOnly=yes -i ~/.ssh/deploy_key "$SSH_USER@$SSH_HOST" "bash /tmp/deploy.sh $APP_PATH_IN $DEPLOY_BRANCH '$HEALTH_URL_IN'"
           fi
 
       - name: Health check (informational)
