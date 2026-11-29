@@ -33,7 +33,7 @@ on:
         required: false
         type: string
       fault_injection:
-        description: 'STAGING-ONLY test hook (MAG2-724): before_pull | fetch | after_pull forces a failure at that point to prove the error handling. Ignored for any other environment.'
+        description: 'STAGING-ONLY test hook (MAG2-724): before_pull | fetch | after_pull forces a failure at that point to prove the error handling; compile_once fails only the first di:compile attempt to prove the retry. Ignored for any other environment.'
         required: false
         type: string
         default: ''
@@ -362,8 +362,29 @@ jobs:
           echo "🔧 Running Magento setup upgrade..."
           php bin/magento setup:upgrade
 
+          # MAG2-724 follow-up: ONE retry of di:compile. On staging it failed 2 of ~85 runs with an rmdir race inside
+          # generated/ (something still writing generated/code while compile clears it). A failed first attempt re-swaps
+          # generated/ the same atomic way and compiles once more; a second failure trips the trap in phase 'tree' as
+          # before (maintenance stays ON). Both attempts run inside an `if`, so the first failure does not fire the trap.
+          # Test hook: fault_injection=compile_once makes ONLY the first attempt fail (staging only, inject_fault's guard).
+          compile_attempt() {
+            if [ "$1" = 1 ]; then inject_fault compile_once || return 1; fi
+            php bin/magento setup:di:compile
+          }
           echo "🔧 Compiling DI..."
-          php bin/magento setup:di:compile
+          if ! compile_attempt 1; then
+            echo "⚠️ di:compile attempt 1 failed — re-swapping generated/ and retrying once (MAG2-724)"
+            sleep 15
+            mv generated "generated.old.$(date +%s).retry" 2>/dev/null || true
+            mkdir -p generated/code generated/metadata
+            composer dump-autoload --no-dev
+            echo "🔧 Compiling DI (attempt 2)..."
+            if ! compile_attempt 2; then
+              echo "❌ di:compile failed twice — leaving the deploy to the trap (maintenance stays ON)"
+              false
+            fi
+            echo "✅ di:compile succeeded on attempt 2"
+          fi
 
           echo "📦 Composer autoload (optimized, after compile)..."
           composer dump-autoload --optimize --no-dev
@@ -496,7 +517,7 @@ jobs:
 
           if [ "$SYSTEM_TYPE" = "magento" ]; then
             case "$FAULT" in
-              ''|before_pull|fetch|after_pull) ;;
+              ''|before_pull|fetch|after_pull|compile_once) ;;
               *) echo "❌ invalid fault_injection value — refusing"; exit 1 ;;
             esac
             if [ -n "$FAULT" ]; then echo "🧪 fault injection requested for $DEPLOY_ENV: $FAULT"; fi
