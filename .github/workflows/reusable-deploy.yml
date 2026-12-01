@@ -33,10 +33,20 @@ on:
         required: false
         type: string
       fault_injection:
-        description: 'STAGING-ONLY test hook (MAG2-724): before_pull | fetch | after_pull forces a failure at that point to prove the error handling; compile_once fails only the first di:compile attempt to prove the retry. Ignored for any other environment.'
+        description: 'STAGING-ONLY test hook (MAG2-724, MAG2-1127 U37): before_pull | fetch | after_pull forces a failure at that point to prove the error handling; compile_once fails only the first di:compile attempt to prove the retry; before_open fails after the build while the site is still closed; after_open fails right after the site re-opens. Ignored for any other environment.'
         required: false
         type: string
         default: ''
+      warm_max:
+        description: 'MAG2-1127 U37: URL cap for dev/tools/cache-warmer.sh, run INSIDE the deploy right after the page-cache purge and before the search reindex. 0 = no warming here.'
+        required: false
+        type: number
+        default: 0
+      reindex_before_ban:
+        description: 'MAG2-1127 U37: run the catalogsearch_fulltext reindex while the site is still closed, BEFORE the page-cache purge (the old order). Needed when a batch makes an attribute filterable or searchable. Set automatically when the incoming commits touch Setup/Patch, db_schema.xml, module.xml, search_request.xml, app/etc/config.php or composer.lock, and on a re-run that finishes an unfinished deploy.'
+        required: false
+        type: boolean
+        default: false
     secrets:
       ssh_key:
         description: 'SSH private key'
@@ -80,6 +90,8 @@ jobs:
           HEALTH_URL_IN: ${{ inputs.health_check_url }}
           SSH_USER: ${{ inputs.ssh_user }}
           SSH_HOST: ${{ inputs.ssh_host }}
+          WARM_MAX_IN: ${{ inputs.warm_max }}
+          REINDEX_BEFORE_BAN_IN: ${{ inputs.reindex_before_ban }}
         run: |
           echo "Deploying $SYSTEM_TYPE to $DEPLOY_ENV..."
 
@@ -104,6 +116,15 @@ jobs:
           #   5. cron is disabled and re-enabled by editing THIS environment's cron:run lines in place, under a lock shared by
           #      both environments (they share one crontab); a saved crontab is never reinstalled, and an unreadable or empty
           #      crontab is never written back.
+          #   6. MAG2-1127 U37 (2026-12-01): while the site is closed, var/aic_deploy_503.on sits beside the flag and the store's
+          #      pub/.htaccess answers every request that would run PHP with a static 503 page (Retry-After), before Magento.
+          #      A web request that reached Magento built an ObjectManager before the maintenance check and wrote interceptors
+          #      into generated/code while setup:di:compile (CompilerPreparation) was deleting it: "Directory not empty", both
+          #      attempts, twice on production on 2026-12-01. The rule needs BOTH files, so a by-hand maintenance:disable always
+          #      re-opens the site even if a failed run left the on-file behind;
+          #   7. U37 reorder: every cache type except full_page is flushed while closed; the site re-opens; then the page-cache
+          #      purge, the health check, the optional warmer and the search reindex run with the site open. Cron stays off
+          #      until the deploy's own reindex is done, as before.
           # -E (errtrace) is required: without it a failure INSIDE a function exits the script WITHOUT running the ERR trap
           # (measured with bash 5.3, temp-scripts/20260914_bash_err_trap_function_test.sh; re-checked on the server's 5.1.8).
           set -Eeo pipefail
@@ -117,6 +138,10 @@ jobs:
           FAULT="${4:-}"
           RUN_TAG="${5:-manual}"
           DEPLOY_ENV="${6:-}"
+          WARM_MAX="${7:-0}"
+          REINDEX_BEFORE_BAN="${8:-0}"
+          case "$WARM_MAX" in ''|*[!0-9]*) WARM_MAX=0 ;; esac
+          case "$REINDEX_BEFORE_BAN" in 1) ;; *) REINDEX_BEFORE_BAN=0 ;; esac
           # Run dir next to the docroots (= the account home; the pipeline's own login home is a different directory).
           RUN_DIR="$(dirname "$APP_PATH")/.aic_deploy"
           BACKUP_DIR="$RUN_DIR/backup_${RUN_TAG}"
@@ -125,6 +150,13 @@ jobs:
           HEALTH_HOST="${HEALTH_URL#*://}"; HEALTH_HOST="${HEALTH_HOST%%/*}"
           CRON_TAG="# MAG2-426-DEPLOY-DISABLED "
           MARKER="var/.maintenance.deploy"
+          # MAG2-1127 U37: the store's pub/.htaccess answers 503 from pub/errors/aic-deploy-503.html, before PHP, while this file
+          # AND var/.maintenance.flag exist. Created with the flag; removed when the site re-opens; kept while a failed run keeps
+          # the site closed (nothing then boots on the unbuilt tree).
+          EDGE="var/aic_deploy_503.on"
+          # Incoming paths that can change the search index mapping: with any of them the reindex runs before the page-cache purge.
+          SEARCH_RE='(^|/)Setup/Patch/|(^|/)etc/(db_schema|module|search_request)[.]xml$|^app/etc/config[.]php$|^composer[.]lock$'
+          ts() { date -u +%H:%M:%SZ; }
           PHASE="preflight"
           PRE_MAINT=0
           INHERITED=0
@@ -220,7 +252,8 @@ jobs:
               preflight|writers|fetch)
                 if [ "$INHERITED" = "1" ]; then
                   # A previous deploy did not finish, so the tree may be unbuilt: nothing to restore, keep it closed.
-                  echo "⛔ Maintenance stays ON: a previous deploy did not finish, so the tree may be unbuilt ($MARKER kept)."
+                  touch "$EDGE" 2>/dev/null
+                  echo "⛔ Maintenance stays ON: a previous deploy did not finish, so the tree may be unbuilt ($MARKER and $EDGE kept)."
                   echo "   Fix the cause and re-run the deploy, or follow ops-runbook section 4."
                 else
                   # The code tree has NOT changed: put the site back exactly as it was.
@@ -234,35 +267,42 @@ jobs:
                     fi
                   fi
                   if [ "$PRE_MAINT" = "0" ]; then
-                    # This run set the flag and the marker: take both off.
-                    rm -f var/.maintenance.flag "$MARKER" && echo "↩️ maintenance flag removed — code unchanged, site open as before"
+                    # This run set the flag, the marker and the on-file: take all three off.
+                    rm -f var/.maintenance.flag "$EDGE" "$MARKER" && echo "↩️ maintenance flag removed — code unchanged, site open as before"
+                  else
+                    # Maintenance was set by hand and stays on; the static 503 this run added comes off.
+                    rm -f "$EDGE" && echo "↩️ $EDGE removed — code unchanged, maintenance stays on as it was set by hand"
                   fi
                   if [ "$KEEP_BACKUP" = "0" ]; then rm -rf "$BACKUP_DIR"; fi
                 fi
                 ;;
               tree|built)
-                touch var/.maintenance.flag
+                touch var/.maintenance.flag "$EDGE"
                 if [ "$PHASE" = "tree" ]; then WHAT="the pulled code is not built"; else WHAT="the build completed but a later step failed"; fi
                 echo "⛔ LEAVING MAINTENANCE ON and $ENV_TOKEN cron:run DISABLED — $WHAT."
                 if [ "$PRE_MAINT" = "0" ]; then
                   echo "run $RUN_TAG failed in phase $PHASE at $(date -u +%FT%TZ) (exit $exit_code)" > "$MARKER"
                   echo "   Recover EITHER by re-running this deploy (it sees $MARKER, finishes the build, re-opens the site"
                   echo "   and re-enables cron), OR by the ops-runbook section 4 manual sequence followed by:"
-                  echo "     php bin/magento maintenance:disable && rm -f $MARKER"
+                  echo "     php bin/magento maintenance:disable && rm -f $MARKER $EDGE"
                   echo "     and removing the '$CRON_TAG' prefix from the $ENV_TOKEN cron:run line (crontab -e)."
+                  echo "   Until then requests that would run PHP get the static 503 page from pub/.htaccess ($EDGE + the flag)."
                 else
                   # Maintenance was set by hand before this deploy: no marker, so a re-run finishes the build and leaves it on.
                   echo "   Maintenance was set by hand before this deploy, so no marker is written: re-running this deploy finishes"
                   echo "   the build, re-enables cron and leaves maintenance ON. Or follow the ops-runbook section 4 manual sequence"
-                  echo "   and remove the '$CRON_TAG' prefix from the $ENV_TOKEN cron:run line (crontab -e)."
+                  echo "   and remove the '$CRON_TAG' prefix from the $ENV_TOKEN cron:run line (crontab -e), then rm -f $EDGE (the"
+                  echo "   static 503 this run added; maintenance itself stays on as it was set by hand)."
                 fi
                 echo "   Backups for this run: $BACKUP_DIR"
                 ;;
               open)
+                rm -f "$EDGE"
                 if [ "$(cron_disabled_lines)" != "0" ]; then
                   if cron_restore && [ "$(cron_disabled_lines)" = "0" ]; then echo "↩️ $ENV_TOKEN cron:run re-enabled"; else echo "⚠️ $ENV_TOKEN cron:run is STILL DISABLED — remove the '$CRON_TAG' prefix from its line (crontab -e). Backups: $BACKUP_DIR"; fi
                 fi
                 echo "⚠️ Site left OPEN (the build completed); investigate the failed post-open step."
+                echo "   If the page-cache purge did not run (U37: it runs after the site re-opens): php bin/magento cache:flush full_page"
                 ;;
             esac
             exit $exit_code
@@ -277,8 +317,17 @@ jobs:
             # for maintenance set by hand.
             echo "run $RUN_TAG in progress since $(date -u +%FT%TZ)" > "$MARKER"
           fi
-          echo "🔒 Maintenance ON via var/.maintenance.flag — no CLI boot on a stale tree (MAG2-724)..."
+          echo "🔒 Maintenance ON via var/.maintenance.flag at $(ts) — no CLI boot on a stale tree (MAG2-724)..."
           touch var/.maintenance.flag
+          # MAG2-1127 U37: from here no web request may reach PHP (see EDGE above). The rule ships with the store code; on a
+          # tree whose pub/.htaccess does not carry it yet the on-file is inert and Magento answers the 503 as before.
+          touch "$EDGE"
+          if grep -q 'aic_deploy_503[.]on' pub/.htaccess 2>/dev/null; then
+            echo "🧱 Static 503 ON ($EDGE + flag): requests that would run PHP are answered by pub/.htaccess, before Magento (U37)"
+          else
+            echo "ℹ️ $EDGE created, but this tree's pub/.htaccess has no deploy-503 rule yet: Magento answers the 503 until the pulled code brings it"
+          fi
+          if [ "$PRE_MAINT" = "1" ]; then echo "   (maintenance was set by hand: any var/.maintenance.ip exemption is suspended until the build ends)"; fi
 
           # Private run directory next to the docroots; mkdir -m does not tighten a directory that already exists.
           mkdir -p -m 700 "$RUN_DIR"
@@ -333,6 +382,25 @@ jobs:
             false
           fi
 
+          # MAG2-1127 U37: the search reindex normally runs AFTER the site re-opens. Keep the old order (reindex while closed,
+          # before the page-cache purge) when the incoming commits can change the search index mapping: a newly filterable
+          # attribute rendered against the old index empties category listings, and the page cache would keep them.
+          if [ "$REINDEX_BEFORE_BAN" = "1" ]; then
+            echo "ℹ️ reindex_before_ban requested: the search reindex runs while the site is closed, before the page-cache purge"
+          elif [ "$INHERITED" = "1" ]; then
+            REINDEX_BEFORE_BAN=1
+            echo "ℹ️ finishing an unfinished deploy (its change set is unknown here): the search reindex runs before the page-cache purge"
+          elif git diff --no-renames --name-only HEAD "origin/$BRANCH" > "$BACKUP_DIR/incoming_paths.txt"; then
+            if grep -E -q "$SEARCH_RE" "$BACKUP_DIR/incoming_paths.txt"; then
+              REINDEX_BEFORE_BAN=1
+              echo "ℹ️ the incoming commits touch a path that can change the search index mapping, so the search reindex runs before the page-cache purge:"
+              grep -E "$SEARCH_RE" "$BACKUP_DIR/incoming_paths.txt" | head -10 | sed 's/^/     /' || true
+            fi
+          else
+            REINDEX_BEFORE_BAN=1
+            echo "⚠️ could not list the incoming paths, so the search reindex runs before the page-cache purge"
+          fi
+
           # From here the code tree changes: a failure must NOT re-open the site.
           PHASE="tree"
           if [ "$PRE_MAINT" = "0" ]; then
@@ -344,6 +412,12 @@ jobs:
           # (app/etc/config.php, hyva-themes.json) each deploy. Tracked as MAG2-416 "Deferred".
           git stash --quiet 2>/dev/null || true
           git merge --ff-only "origin/$BRANCH"
+          # U37: the deploy-503 rule ships with the store code, so its state is the PULLED tree's (a deploy can bring it).
+          if grep -q 'aic_deploy_503[.]on' pub/.htaccess 2>/dev/null; then
+            echo "🧱 the pulled pub/.htaccess carries the deploy-503 rule: static 503 active ($(ts))"
+          else
+            echo "ℹ️ the pulled pub/.htaccess has no deploy-503 rule: web requests still reach Magento's maintenance page"
+          fi
 
           inject_fault after_pull
 
@@ -404,32 +478,56 @@ jobs:
           fi
           PHASE="built"
 
-          echo "🧹 Flushing cache..."
-          php bin/magento cache:flush
+          # MAG2-1127 U37 reorder: flush every cache type EXCEPT full_page while the site is closed. With full_page left out,
+          # cache:flush dispatches no flush-all event, so Varnish is not purged and pages cached before the deploy keep being served
+          # while the site is closed. The list comes from cache:status, so Hyva, Amasty and Magewire types are included. If it
+          # cannot be read, fall back to the full flush (the old order: page cache purged while closed).
+          FPC_FLUSHED=0
+          NONFPC=""
+          if php bin/magento cache:status > "$BACKUP_DIR/cache_status.txt" 2>&1; then
+            NONFPC="$(awk '/^[[:space:]]*[a-z0-9_]+: [01][[:space:]]*$/ { t = $1; sub(/:$/, "", t); if (t != "full_page") printf "%s ", t }' "$BACKUP_DIR/cache_status.txt" 2>/dev/null || true)"
+            if ! grep -q '^[[:space:]]*full_page: [01][[:space:]]*$' "$BACKUP_DIR/cache_status.txt"; then NONFPC=""; fi
+            case " $NONFPC " in *" config "*) ;; *) NONFPC="" ;; esac
+          fi
+          # shellcheck disable=SC2086
+          if [ -n "$NONFPC" ] && php bin/magento cache:flush $NONFPC; then
+            echo "🧹 Flushed every cache type except full_page while closed (no page-cache purge yet): $NONFPC"
+          else
+            echo "⚠️ could not flush the cache types without full_page, so flushing ALL caches now (old order: page cache purged while closed)"
+            php bin/magento cache:flush
+            FPC_FLUSHED=1
+          fi
 
-          echo "🔁 Reindexing catalogsearch_fulltext..."
-          php bin/magento indexer:reindex catalogsearch_fulltext || true
+          inject_fault before_open
+
+          if [ "$REINDEX_BEFORE_BAN" = "1" ]; then
+            echo "🔁 Reindexing catalogsearch_fulltext while closed, before the page-cache purge..."
+            php bin/magento indexer:reindex catalogsearch_fulltext || true
+            echo "🔁 reindex done at $(ts)"
+          fi
 
           if [ "$PRE_MAINT" = "1" ]; then
             echo "ℹ️ Maintenance was already ON before this deploy (set by hand) — leaving it on."
+            rm -f "$EDGE"
           else
             echo "🔓 Disabling maintenance mode..."
             php bin/magento maintenance:disable
-            rm -f "$MARKER"
+            rm -f "$EDGE" "$MARKER"
+            echo "🔓 site re-opened at $(ts)"
           fi
           PHASE="open"
 
-          # Re-enable this environment's cron:run (consumers restart on the next cron tick), and confirm no deploy prefix is
-          # left on its line — that also catches a line the old workflow prefixed twice.
-          if [ "$(cron_disabled_lines)" != "0" ]; then
-            if cron_restore && [ "$(cron_disabled_lines)" = "0" ]; then
-              echo "↩️ $ENV_TOKEN cron:run re-enabled"
-            else
-              echo "❌ could not re-enable $ENV_TOKEN cron:run"
-              false
-            fi
+          inject_fault after_open
+
+          # U37: purge the page cache only now that the site is open (Varnish: a full ban; built-in page cache: emptied). A failure
+          # here trips the trap in phase 'open': the site stays open on the new build, the run goes red.
+          if [ "$FPC_FLUSHED" = "0" ]; then
+            echo "🧹 Flushing full_page after the re-open..."
+            php bin/magento cache:flush full_page
           fi
 
+          # U37: the health check runs right after the page-cache purge, before the warmer and the reindex, so a broken build
+          # is caught first.
           # MAG2-426: real post-deploy health check — server-side against the origin (https://10.64.162.42/ with the env
           # Host header) so it BYPASSES the Cloudflare WAF that 403s the GitHub-runner curl. A non-200 fails the deploy
           # (trap in phase 'open': the site stays open, the run goes red). Skipped while maintenance was set by hand.
@@ -443,6 +541,40 @@ jobs:
             done
             if [ "$HC_OK" != "1" ]; then
               echo "❌ FATAL: post-deploy origin health check did not return 200 — failing deploy (MAG2-426)"
+              false
+            fi
+          fi
+
+          # U37: warm the first sitemap tier before the reindex (non-fatal, capped at 15 minutes). Off when warm_max is 0.
+          if [ "$WARM_MAX" -gt 0 ] && [ "$PRE_MAINT" = "0" ] && [ -n "$HEALTH_HOST" ]; then
+            if [ -f dev/tools/cache-warmer.sh ]; then
+              echo "🔥 Warming up to $WARM_MAX URLs (dev/tools/cache-warmer.sh)..."
+              # --foreground keeps the warmer in the deploy's process group, so `kill -TERM -- -<pid>` still stops everything.
+              if timeout --foreground 900 bash dev/tools/cache-warmer.sh --host "$HEALTH_HOST" --max "$WARM_MAX"; then
+                echo "🔥 warm done at $(ts)"
+              else
+                echo "⚠️ the warmer failed or timed out (non-fatal; the site is open)"
+              fi
+            else
+              echo "ℹ️ dev/tools/cache-warmer.sh is not in this tree: no warming"
+            fi
+          fi
+
+          # U37: the search reindex, with the site open (unless it already ran while closed). Non-fatal, as before.
+          if [ "$REINDEX_BEFORE_BAN" = "0" ]; then
+            echo "🔁 Reindexing catalogsearch_fulltext (site open)..."
+            php bin/magento indexer:reindex catalogsearch_fulltext || true
+            echo "🔁 reindex done at $(ts)"
+          fi
+
+          # Re-enable this environment's cron:run (consumers restart on the next cron tick) only now, after the deploy's own
+          # reindex, as before (U37 keeps that rule), and confirm no deploy prefix is
+          # left on its line — that also catches a line the old workflow prefixed twice.
+          if [ "$(cron_disabled_lines)" != "0" ]; then
+            if cron_restore && [ "$(cron_disabled_lines)" = "0" ]; then
+              echo "↩️ $ENV_TOKEN cron:run re-enabled"
+            else
+              echo "❌ could not re-enable $ENV_TOKEN cron:run"
               false
             fi
           fi
@@ -462,7 +594,7 @@ jobs:
             # (deploy.sh's trap runs, and the wrapper still records the exit code).
             cat > launch.sh << 'EOF'
           #!/bin/bash
-          # launch.sh <run dir> <run tag> <app path> <branch> <health url> <fault> <run tag> <deploy env>
+          # launch.sh <run dir> <run tag> <app path> <branch> <health url> <fault> <run tag> <deploy env> <warm max> <reindex before ban>
           RUN_DIR="$1"; TAG="$2"; shift 2
           case "$RUN_DIR" in */.aic_deploy) ;; *) echo "REFUSED: unexpected run dir"; exit 64 ;; esac
           umask 077
@@ -517,10 +649,15 @@ jobs:
 
           if [ "$SYSTEM_TYPE" = "magento" ]; then
             case "$FAULT" in
-              ''|before_pull|fetch|after_pull|compile_once) ;;
+              ''|before_pull|fetch|after_pull|compile_once|before_open|after_open) ;;
               *) echo "❌ invalid fault_injection value — refusing"; exit 1 ;;
             esac
             if [ -n "$FAULT" ]; then echo "🧪 fault injection requested for $DEPLOY_ENV: $FAULT"; fi
+            # MAG2-1127 U37 inputs: both reach the server inside a quoted command line, so only these shapes pass.
+            case "$WARM_MAX_IN" in ''|*[!0-9]*) echo "❌ invalid warm_max (a whole number) — refusing"; exit 1 ;; esac
+            if [ "${#WARM_MAX_IN}" -gt 4 ]; then echo "❌ warm_max above 9999 — refusing"; exit 1; fi
+            case "$REINDEX_BEFORE_BAN_IN" in true) RBB=1 ;; false|'') RBB=0 ;; *) echo "❌ invalid reindex_before_ban — refusing"; exit 1 ;; esac
+            echo "ℹ️ warm_max=$WARM_MAX_IN reindex_before_ban=$RBB (U37)"
             REMOTE="$SSH_USER@$SSH_HOST"
             SSH_OPTS="-o IdentitiesOnly=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i $HOME/.ssh/deploy_key"
             # The ssh login has its own home directory, so "~" is ambiguous: use the directory next to the docroots.
@@ -530,7 +667,7 @@ jobs:
             scp $SSH_OPTS deploy.sh "$REMOTE:$RDIR/${RUN_TAG}.sh"
             scp $SSH_OPTS launch.sh "$REMOTE:$RDIR/${RUN_TAG}.launch.sh"
             LAUNCH_RC=0
-            LAUNCH_OUT=$(ssh $SSH_OPTS "$REMOTE" "bash $RDIR/${RUN_TAG}.launch.sh $RDIR ${RUN_TAG} '$APP_PATH_IN' '$DEPLOY_BRANCH' '$HEALTH_URL_IN' '${FAULT}' '${RUN_TAG}' '${DEPLOY_ENV}'") || LAUNCH_RC=$?
+            LAUNCH_OUT=$(ssh $SSH_OPTS "$REMOTE" "bash $RDIR/${RUN_TAG}.launch.sh $RDIR ${RUN_TAG} '$APP_PATH_IN' '$DEPLOY_BRANCH' '$HEALTH_URL_IN' '${FAULT}' '${RUN_TAG}' '${DEPLOY_ENV}' '${WARM_MAX_IN}' '${RBB}'") || LAUNCH_RC=$?
             echo "$LAUNCH_OUT"
             if [ "$LAUNCH_RC" = "75" ]; then
               echo "❌ Refused: a deploy is already running on the server for this docroot. Nothing was started."
