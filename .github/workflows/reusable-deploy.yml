@@ -38,10 +38,10 @@ on:
         type: string
         default: ''
       warm_max:
-        description: 'MAG2-1127 U37: URL cap for dev/tools/cache-warmer.sh, run INSIDE the deploy right after the page-cache purge and before the search reindex. 0 = no warming here.'
+        description: 'MAG2-1127 U37: URL cap for dev/tools/cache-warmer.sh, run INSIDE the deploy right after the page-cache purge and before the search reindex. 0 = no warming here. A STRING of digits on purpose: a workflow_dispatch number input reaches a caller as a string, and a string passed to a number-typed workflow_call input fails the whole run at parse time with 0 jobs (staging runs 46722396576 and 46723504642). Callers pass e.g. format(''{0}'', inputs.warm_max) or ''300''; the runner refuses anything but 1-4 digits.'
         required: false
-        type: number
-        default: 0
+        type: string
+        default: '0'
       reindex_before_ban:
         description: 'MAG2-1127 U37: run the catalogsearch_fulltext reindex while the site is still closed, BEFORE the page-cache purge (the old order). Needed when a batch makes an attribute filterable or searchable. Set automatically when the incoming commits touch Setup/Patch, db_schema.xml, module.xml, search_request.xml, app/etc/config.php or composer.lock, and on a re-run that finishes an unfinished deploy.'
         required: false
